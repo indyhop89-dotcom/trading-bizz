@@ -93,7 +93,8 @@ export async function fetchStockMovementData() {
       !l.invoice.is_deleted &&
       !MOVEMENT_STATUSES_EXCLUDED.includes(l.invoice.status) &&
       !!l.invoice.eway_bill_no &&
-      !(l.invoice.invoice_type === 'purchase' && l.invoice.source_invoice_id)
+      !(l.invoice.invoice_type === 'purchase' && l.invoice.source_invoice_id) &&
+      l.invoice.invoice_type !== 'service' // CHANGED: service invoices never move stock
     ),
   }
 }

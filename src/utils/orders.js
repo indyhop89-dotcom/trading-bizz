@@ -80,3 +80,23 @@ export function getOrderProgress(legs, docsByLeg) {
   }
   return { legNo: current?.leg_no ?? null, totalLegs: legs.length, stage }
 }
+
+// CHANGED (2026-12-01): saving an E-way Bill marks the invoice's leg
+// delivered / cargo dispatched (Invoices → saveEwbForm). Cancelling or
+// deleting that invoice now undoes it — but only when no other live invoice
+// on the same leg still has an E-way Bill, and only if the leg is still on
+// the values the E-way Bill set (a status someone changed by hand is left alone).
+export async function revertLegAfterInvoiceRemoved(supabase, legId, removedInvoiceId) {
+  if (!legId) return { reverted: false }
+  const { data: others, error } = await supabase.from('invoices')
+    .select('id,invoice_type,source_invoice_id')
+    .eq('order_leg_id', legId).eq('is_deleted', false).neq('status', 'cancelled')
+    .not('eway_bill_no', 'is', null).neq('id', removedInvoiceId)
+  if (error) return { reverted: false, error }
+  const stillMoved = (others || []).some(i => !(i.invoice_type === 'purchase' && i.source_invoice_id))
+  if (stillMoved) return { reverted: false }
+  const { error: upErr } = await supabase.from('order_legs')
+    .update({ movement_status: 'pending', cargo_status: 'awaiting_cargo' })
+    .eq('id', legId).eq('movement_status', 'delivered').eq('cargo_status', 'cargo_dispatched')
+  return { reverted: !upErr, error: upErr }
+}

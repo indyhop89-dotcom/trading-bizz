@@ -16,9 +16,10 @@ import { cleanProductName, findProductByName, productKey } from '../../utils/pro
 import { useAuth } from '../../hooks/useAuth'
 import { fetchAllPages } from '../../utils/query'
 import { hasFullAccess } from '../../utils/roles'
+import ProductCleanup from './ProductCleanup' // CHANGED: merge / rename / fix lines with no product
 
 const UNITS = ['Nos', 'Kg', 'Pcs', 'Box', 'Mtr', 'Ltr', 'Set']
-const TABS  = ['Opening Stock', 'Stock Position', 'Adjustments', 'Products']
+const TABS  = ['Opening Stock', 'Stock Position', 'Adjustments', 'Products', 'Clean-up'] // CHANGED: product clean-up tools
 const ADJUSTMENT_REASONS = [
   { value: 'shortfall', label: 'Shortfall (found less than expected)' },
   { value: 'damage',    label: 'Damage / write-off' },
@@ -1875,6 +1876,7 @@ export default function Stock() {
       {tab === 'Opening Stock'  && <OpeningStock />}
       {tab === 'Adjustments'    && <StockAdjustments />}
       {tab === 'Products'       && <Products />}
+      {tab === 'Clean-up'       && <ProductCleanup />}
     </div>
   )
 }

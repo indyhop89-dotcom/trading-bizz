@@ -10,7 +10,8 @@ import { fmtDate, today, currentFYLabel } from '../../utils/dates'
 import { useAuth } from '../../hooks/useAuth' // CHANGED: master/admin-only delete, same convention as PI/PO/Invoices
 import { hasFullAccess } from '../../utils/roles'
 import { useEntityAccess } from '../../hooks/useEntityAccess'
-import { suggestNextNo } from '../../utils/numbering' // CHANGED: replaces the unconfirmed next_exp_no RPC
+import { suggestNextNo } from '../../utils/numbering'
+import AccountSelect from '../../components/AccountSelect' // CHANGED: paid-from bank / cash account // CHANGED: replaces the unconfirmed next_exp_no RPC
 import { isValidGSTIN, isValidPAN, GSTIN_ERROR, PAN_ERROR } from '../../utils/validation'
 import { excludeAutoPurchaseMirrors } from '../../utils/query'
 // CHANGED: freight expenses can be tagged to transporter challans — see utils/challans.js.
@@ -49,7 +50,7 @@ const EMPTY = {
   vendor_entity_id: '', vendor_name: '', vendor_gstin: '',
   vendor_invoice_no: '', vendor_invoice_date: '', // CHANGED: the vendor's own bill number + date
   party_id: '', due_date: '',
-  order_id: '', order_leg_id: '', invoice_id: '', status: 'unpaid', notes: '',
+  order_id: '', order_leg_id: '', invoice_id: '', paid_override: false, notes: '',
 }
 
 // expense_date + n days → ISO date string, for auto due dates from a party's terms
@@ -223,7 +224,7 @@ export default function Expenses() {
       vendor_invoice_no: e.vendor_invoice_no || '', vendor_invoice_date: e.vendor_invoice_date || '',
       party_id: e.party_id || '', due_date: e.due_date || '',
       order_id: e.order_id || '', invoice_id: e.invoice_id || '',
-      status: e.status || 'unpaid', notes: e.notes || '',
+      paid_override: !!e.paid_override, notes: e.notes || '',
     })
     setModalOpen(true)
   }
@@ -364,6 +365,10 @@ export default function Expenses() {
   async function handleSave() {
     if (!form.entity_id || !form.description) return setToast({ message: 'Entity and description are required', type: 'error' })
     if (!form.expense_type) return setToast({ message: 'Expense type is required', type: 'error' })
+    // CHANGED: party is required — an expense with only a typed vendor name
+    // never reaches the Party Ledger. Old expenses without one can still be
+    // opened; they must get a party when next saved.
+    if (!form.party_id) return setToast({ message: 'Party is required — pick the vendor from the party list (or add it)', type: 'error' })
     const amount    = roundRupees(toNum(form.amount))
     if (!amount) return setToast({ message: 'Amount is required', type: 'error' })
     if (!isValidGSTIN(form.vendor_gstin)) return setToast({ message: GSTIN_ERROR, type: 'error' })
@@ -413,7 +418,9 @@ export default function Expenses() {
       // TDS/TCS is no longer recorded at booking time — it's decided when the
       // party is actually paid (Party Payments tab), mirroring how invoice
       // TDS/TCS moved to payment time. See PartyPayments below.
-      status:          form.status,
+      // CHANGED: status is kept by the database from Party Payments (migration
+      // 065). Only the manual "Paid" override is sent from here.
+      paid_override:   !!form.paid_override,
       notes:           form.notes || null,
     }
     // CHANGED: .select('id') — the new expense's id is needed to tag its challans.
@@ -472,9 +479,16 @@ export default function Expenses() {
     const md = (!dateFrom || (e.expense_date || '') >= dateFrom) && (!dateTo || (e.expense_date || '') <= dateTo)
     return ms && mt && me && mo && md
   })
-  // CHANGED: the Unpaid / Paid cards follow the filters, so they total what the list shows
-  const totalUnpaid = filtered.filter(e => e.status === 'unpaid').reduce((s, e) => s + e.total_amount, 0)
-  const totalPaid   = filtered.filter(e => e.status === 'paid').reduce((s, e) => s + e.total_amount, 0)
+  // CHANGED: cards follow the filters and use money actually paid (cash + TDS,
+  // from Party Payments) — the same figures the Party Ledger uses.
+  //   Paid        = settled_amount
+  //   Outstanding = bill − settled, for bills not marked Paid by hand
+  //   Short       = bill − settled, for bills marked Paid by hand (override)
+  const live = filtered.filter(e => e.status !== 'cancelled')
+  const gap  = e => Math.max(0, round2((e.total_amount || 0) - (e.settled_amount || 0)))
+  const totalPaid   = round2(live.reduce((s, e) => s + (e.settled_amount || 0), 0))
+  const totalUnpaid = round2(live.filter(e => !e.paid_override).reduce((s, e) => s + gap(e), 0))
+  const totalShort  = round2(live.filter(e => e.paid_override).reduce((s, e) => s + gap(e), 0))
   // Filter choices: only entities and orders that actually have an expense
   const entityOptions = entities.filter(en => expenses.some(e => e.entity_id === en.id)).map(en => ({ value: en.id, label: en.short_name || en.name }))
   const orderOptions  = orders.filter(o => expenses.some(e => e.order_id === o.id)).map(o => ({ value: o.id, label: o.name }))
@@ -550,7 +564,18 @@ export default function Expenses() {
       } },
     { label: 'Vendor',   render: e => <span style={{ fontSize: '12px', color: C.textSoft }}>{e.vendor?.short_name || e.vendor?.name || e.vendor_name || '—'}{e.is_rcm && <span style={{ marginLeft: '6px' }}><Badge status='rcm' label='RCM' /></span>}</span> },
     { label: 'Total',    right: true, render: e => <span style={{ fontWeight: 600 }}>{formatINR(e.total_amount)}</span> },
-    { label: 'Status',   render: e => <Badge status={e.status} /> },
+    { label: 'Status',   render: e => (
+      <div>
+        <Badge status={e.status} />
+        {/* CHANGED: show what's actually been paid when it isn't the full bill */}
+        {(e.settled_amount || 0) > 0 && gap(e) > 0.5 && (
+          <div style={{ fontSize: '11px', color: C.textSoft, marginTop: '3px' }}>paid {formatINR(e.settled_amount)}</div>
+        )}
+        {e.paid_override && gap(e) > 0.5 && (
+          <div style={{ fontSize: '11px', color: C.warning, marginTop: '2px' }}>marked Paid · short {formatINR(gap(e))}</div>
+        )}
+      </div>
+    ) },
     // CHANGED: the Docs column (and its + Doc upload) is no longer shown on this list. Documents already uploaded are untouched.
     // CHANGED: per-row edit — anyone who can see the expense; the database still decides who may save
     { label: '', render: e => <Btn size='sm' variant='ghost' onClick={ev => { ev.stopPropagation(); openEdit(e) }}>Edit</Btn> },
@@ -580,7 +605,7 @@ export default function Expenses() {
       </div>
 
       {tab === 'Party Payments' && (
-        <PartyPayments entities={accessEntities} parties={parties} expenses={expenses} canDelete={canDelete} defaultEntityId={defaultEntityId} />
+        <PartyPayments entities={accessEntities} parties={parties} expenses={expenses} canDelete={canDelete} defaultEntityId={defaultEntityId} onChange={load} />
       )}
       {tab === 'RCM Register' && (
         <RcmRegister expenses={expenses} onChange={load} />
@@ -591,8 +616,9 @@ export default function Expenses() {
 
       {tab === 'Expenses' && (<>
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px,1fr))', gap: '12px', marginBottom: '20px' }}>
-        <StatCard label='Unpaid' value={formatINR(totalUnpaid)} color={C.warning} />
-        <StatCard label='Paid'   value={formatINR(totalPaid)} color={C.success} />
+        <StatCard label='Outstanding' value={formatINR(totalUnpaid)} color={C.warning} />
+        <StatCard label='Paid' value={formatINR(totalPaid)} color={C.success} />
+        {totalShort > 0.5 && <StatCard label='Marked Paid, not fully paid' value={formatINR(totalShort)} color={C.danger} />}
       </div>
 
       <div style={{ display: 'flex', gap: '10px', marginBottom: '16px', flexWrap: 'wrap', alignItems: 'center' }}>
@@ -653,10 +679,11 @@ export default function Expenses() {
                 {form.expense_type && !categories.includes(form.expense_type) && <option value={form.expense_type}>{form.expense_type}</option>}
               </Select>
             </FormRow>
-            <FormRow label='Status'>
-              <Select value={form.status} onChange={e => setF('status', e.target.value)}>
-                <option value='unpaid'>Unpaid</option>
-                <option value='paid'>Paid</option>
+            {/* CHANGED: Paid/Partial/Unpaid now follow Party Payments. Manual Paid stays as an override. */}
+            <FormRow label='Payment Status' hint='Follows Party Payments unless marked Paid here'>
+              <Select value={form.paid_override ? 'override' : 'auto'} onChange={e => setF('paid_override', e.target.value === 'override')}>
+                <option value='auto'>From payments</option>
+                <option value='override'>Mark as Paid (override)</option>
               </Select>
             </FormRow>
           </div>
@@ -721,7 +748,7 @@ export default function Expenses() {
           {/* CHANGED: pick from the global party master — auto-fills GSTIN and the
               payment due date. Master/admin can add a new party inline. */}
           <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px' }}>
-            <FormRow label='Party' hint={form.party_id && parties.find(p => p.id === form.party_id)?.payment_terms ? `Terms: ${parties.find(p => p.id === form.party_id).payment_terms}` : undefined}
+            <FormRow label='Party' required hint={form.party_id && parties.find(p => p.id === form.party_id)?.payment_terms ? `Terms: ${parties.find(p => p.id === form.party_id).payment_terms}` : undefined}
               action={canDelete
                 ? <button type='button' onClick={() => setPartyModalOpen(true)}
                     style={{ background: 'none', border: 'none', color: C.accent, fontSize: '11px', cursor: 'pointer', padding: 0, fontFamily: 'inherit' }}>+ Add party</button>
@@ -869,14 +896,14 @@ const EMPTY_PP = {
   // date / mode / reference, so expense_id stays one-to-one per row and the
   // Party Ledger + TDS reports need no change.
   alloc: {},
-  basis: '', mode: 'bank', reference: '', notes: '',
+  basis: '', mode: 'bank', reference: '', notes: '', account_id: '',
   // CHANGED: TDS/TCS now lives here — decided when the party is actually
   // paid, not when the expense was booked (see CATEGORY_TDS/suggestTds above).
   apply_tds: false, tds_section: '', tds_rate: '',
   apply_tcs: false, tcs_section: '', tcs_rate: '',
 }
 
-function PartyPayments({ entities, parties, expenses, canDelete, defaultEntityId }) {
+function PartyPayments({ entities, parties, expenses, canDelete, defaultEntityId, onChange }) {
   const [rows, setRows]         = useState([])
   const [loading, setLoading]   = useState(true)
   const [modalOpen, setModalOpen] = useState(false)
@@ -905,13 +932,15 @@ function PartyPayments({ entities, parties, expenses, canDelete, defaultEntityId
       alloc: {}, // edit works on one saved row, so stays single-expense
       payment_date: r.payment_date || today(),
       basis: String(toNum(r.amount) + toNum(r.tds_amount)), // reconstruct the gross settle amount, same as invoice_payments
-      mode: r.mode || 'bank', reference: r.reference || '', notes: r.notes || '',
+      mode: r.mode || 'bank', reference: r.reference || '', notes: r.notes || '', account_id: r.account_id || '',
       apply_tds: !!toNum(r.tds_amount), tds_section: r.tds_section || '', tds_rate: r.tds_rate != null ? String(r.tds_rate) : '',
       apply_tcs: !!toNum(r.tcs_amount), tcs_section: r.tcs_section || '', tcs_rate: r.tcs_rate != null ? String(r.tcs_rate) : '',
     })
     setModalOpen(true)
   }
 
+  // CHANGED: amount still due on an expense (bill − cash − TDS already recorded)
+  const dueOf = ex => Math.max(0, round2((ex.total_amount || 0) - (ex.settled_amount || 0)))
   // Only the expenses for the chosen entity+party can be settled here.
   const linkableExpenses = expenses.filter(e => e.entity_id === form.entity_id && e.party_id === form.party_id)
 
@@ -924,7 +953,7 @@ function PartyPayments({ entities, parties, expenses, canDelete, defaultEntityId
     setForm(f => {
       const next = { ...f, expense_id: id }
       if (ex) {
-        next.basis = String(ex.total_amount || '')
+        next.basis = String(dueOf(ex) || '')
         const s = suggestTds(ex.expense_type || ex.category)
         if (s && !f.tds_section && !f.tds_rate) { next.apply_tds = true; next.tds_section = s.section; next.tds_rate = String(s.rate) }
       }
@@ -940,7 +969,7 @@ function PartyPayments({ entities, parties, expenses, canDelete, defaultEntityId
     setForm(f => {
       const alloc = { ...(f.alloc || {}) }
       if (ex.id in alloc) delete alloc[ex.id]
-      else alloc[ex.id] = String(ex.total_amount || '')
+      else alloc[ex.id] = String(dueOf(ex) || '')
       const next = { ...f, alloc }
       // Suggest TDS from the first ticked expense's category, same as before.
       if (!(ex.id in (f.alloc || {}))) {
@@ -988,6 +1017,7 @@ function PartyPayments({ entities, parties, expenses, canDelete, defaultEntityId
       expense_id: t.expense_id, financial_year_id: fy?.id || null,
       payment_date: form.payment_date, amount: t.cash, mode: form.mode || null,
       reference: form.reference || null, notes: form.notes || null,
+      account_id: form.account_id || null, // CHANGED: bank / cash account paid from
       tds_section: form.apply_tds ? (form.tds_section || null) : null,
       tds_rate: form.apply_tds ? (toNum(form.tds_rate) || 0) : 0,
       tds_base_amount: form.apply_tds ? t.basis : 0,
@@ -1006,6 +1036,7 @@ function PartyPayments({ entities, parties, expenses, canDelete, defaultEntityId
     setModalOpen(false)
     setToast({ message: editing ? 'Payment updated' : payloads.length > 1 ? `Payment recorded against ${payloads.length} expenses` : 'Payment recorded', type: 'success' })
     load()
+    onChange?.()
   }
   async function handleDelete() {
     if (!confirmDelete) return
@@ -1014,6 +1045,7 @@ function PartyPayments({ entities, parties, expenses, canDelete, defaultEntityId
     else setToast({ message: 'Payment deleted', type: 'success' })
     setConfirmDelete(null)
     load()
+    onChange?.()
   }
 
   const total = rows.reduce((s, r) => s + (r.amount || 0), 0)
@@ -1055,7 +1087,7 @@ function PartyPayments({ entities, parties, expenses, canDelete, defaultEntityId
         <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
           <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px' }}>
             <FormRow label='Entity' required>
-              <Select value={form.entity_id} onChange={e => setForm(f => ({ ...f, entity_id: e.target.value, expense_id: '', alloc: {} }))}>
+              <Select value={form.entity_id} onChange={e => setForm(f => ({ ...f, entity_id: e.target.value, expense_id: '', alloc: {}, account_id: '' }))}>
                 <option value=''>Select entity</option>
                 {entities.map(en => <option key={en.id} value={en.id}>{en.short_name || en.name}</option>)}
               </Select>
@@ -1085,6 +1117,9 @@ function PartyPayments({ entities, parties, expenses, canDelete, defaultEntityId
             <FormRow label='Reference' hint='UTR / cheque no'>
               <Input value={form.reference} onChange={e => setF('reference', e.target.value)} />
             </FormRow>
+            <FormRow label='Paid From'>
+              <AccountSelect entityId={form.entity_id} value={form.account_id} onChange={v => setF('account_id', v)} />
+            </FormRow>
           </div>
           {/* Edit keeps the single dropdown — it changes one saved row. */}
           {form.entity_id && form.party_id && editing && (
@@ -1112,7 +1147,7 @@ function PartyPayments({ entities, parties, expenses, canDelete, defaultEntityId
                       <div key={ex.id} style={{ display: 'flex', alignItems: 'center', gap: '8px', padding: '6px 10px', borderBottom: `1px solid ${C.border}` }}>
                         <input type='checkbox' checked={on} onChange={() => toggleExpense(ex)} style={{ width: '15px', height: '15px', cursor: 'pointer' }} />
                         <span onClick={() => toggleExpense(ex)} style={{ flex: 1, fontSize: '13px', cursor: 'pointer' }}>
-                          {expenseLabel(ex) || ex.description} <span style={{ color: C.textMuted }}>· {fmtDate(ex.expense_date)} · {formatINR(ex.total_amount)}</span>
+                          {expenseLabel(ex) || ex.description} <span style={{ color: C.textMuted }}>· {fmtDate(ex.expense_date)} · {formatINR(ex.total_amount)}{(ex.settled_amount || 0) > 0 ? ` · due ${formatINR(dueOf(ex))}` : ''}</span>
                         </span>
                         {on && (
                           <div style={{ width: '120px' }}>

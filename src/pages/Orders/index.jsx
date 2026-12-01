@@ -24,6 +24,7 @@ import { downloadDocumentExcel } from '../../utils/documentExcel'
 // see utils/documentBuilders.js's header comment for why: a static import
 // of the full page component would defeat route-level code-splitting.
 import { buildPIDoc, buildPODoc, buildInvoiceDoc } from '../../utils/documentBuilders'
+import LegsFlat from './LegsFlat' // CHANGED: flat view — every leg / invoice tranche as its own row
 
 // Per-leg "Generate Docs" convenience action — the leg view here only holds
 // summary columns (piMap/poMap/invMap), so each click fetches that one
@@ -328,6 +329,7 @@ function OrdersList({ refreshKey }) {
   // CHANGED: per-order live progress ("Leg 2/3 · Invoiced") derived from leg
   // document activity — replaces the old expand-row UI.
   const [progressMap, setProgressMap] = useState({})
+  const [view, setView] = useState('orders') // CHANGED: 'orders' | 'legs'
 
   const load = useCallback(async (silent) => {
     if (silent !== true) setLoading(true)
@@ -440,7 +442,14 @@ function OrdersList({ refreshKey }) {
         <input type='date' value={dateFrom} onChange={e=>setDateFrom(e.target.value)} style={{padding:'8px 10px',border:`1.5px solid ${C.border}`,borderRadius:'6px',background:C.surface,fontSize:'13px',outline:'none',fontFamily:'inherit'}} title='From date'/>
         <input type='date' value={dateTo} onChange={e=>setDateTo(e.target.value)} style={{padding:'8px 10px',border:`1.5px solid ${C.border}`,borderRadius:'6px',background:C.surface,fontSize:'13px',outline:'none',fontFamily:'inherit'}} title='To date'/>
         {(dateFrom||dateTo)&&<Btn size='sm' variant='ghost' onClick={()=>{setDateFrom('');setDateTo('')}}>Clear dates</Btn>}
+        {/* CHANGED: switch between one row per order and one row per leg / tranche */}
+        <div style={{display:'flex',border:`1.5px solid ${C.border}`,borderRadius:'6px',overflow:'hidden'}}>
+          {[['orders','Orders'],['legs','All legs']].map(([v,l])=>(
+            <button key={v} onClick={()=>setView(v)} style={{padding:'7px 14px',border:'none',cursor:'pointer',fontFamily:'inherit',fontSize:'13px',fontWeight:view===v?700:500,background:view===v?C.accent:C.surface,color:view===v?'#f5f0e8':C.textSoft}}>{l}</button>
+          ))}
+        </div>
       </div>
+      {view==='legs' && <LegsFlat orders={filtered} onToast={setToast}/>}
 
       {/* CHANGED: bulk-selection action bar, same pattern as PI/PO/Invoices */}
       {canDelete && selected.size > 0 && (
@@ -453,7 +462,7 @@ function OrdersList({ refreshKey }) {
         </div>
       )}
 
-      <div style={{background:C.surface,border:`1px solid ${C.border}`,borderRadius:'8px',overflow:'hidden'}}>
+      {view==='orders' && <div style={{background:C.surface,border:`1px solid ${C.border}`,borderRadius:'8px',overflow:'hidden'}}>
         {loading ? <div style={{padding:'48px',textAlign:'center',color:C.textMuted}}>Loading…</div>
         : <div style={{overflowX:'auto'}}>
             <table style={{width:'100%',borderCollapse:'collapse',fontSize:'13px'}}>
@@ -498,7 +507,7 @@ function OrdersList({ refreshKey }) {
             </table>
           </div>
         }
-      </div>
+      </div>}
 
       <Modal open={modalOpen} onClose={()=>setModalOpen(false)} title='New Order' width={600}>
         <div style={{display:'flex',flexDirection:'column',gap:'14px'}}>

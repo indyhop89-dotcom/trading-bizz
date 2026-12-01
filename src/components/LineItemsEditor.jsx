@@ -208,7 +208,8 @@ const ROW_HEIGHT = 56
 const OVERSCAN = 15
 const VIEWPORT_HEIGHT = 600
 
-export default function LineItemsEditor({ lines, setLines, interstate, products = [], hsnMap, asOfDate, readOnly, showMargin = false, stockMap, roundOffOverride = '', onRoundOffOverrideChange }) {
+// CHANGED: codeLabel — 'SAC' on service invoices (the code is still stored in hsn_code).
+export default function LineItemsEditor({ lines, setLines, interstate, products = [], hsnMap, asOfDate, readOnly, showMargin = false, stockMap, roundOffOverride = '', onRoundOffOverrideChange, codeLabel = 'HSN' }) {
 
   const [applyMarginPct, setApplyMarginPct] = useState('')
   const [scrollTop, setScrollTop] = useState(0)
@@ -449,7 +450,7 @@ export default function LineItemsEditor({ lines, setLines, interstate, products 
             <tr>
               <th style={{ ...th, width: '28px' }}>#</th>
               <th style={{ ...th, minWidth: '160px' }}>Description</th>
-              <th style={{ ...th, width: '90px' }}>HSN</th>
+              <th style={{ ...th, width: '90px' }}>{codeLabel}</th>
               <th style={{ ...th, width: '80px' }}>Qty</th>
               <th style={{ ...th, width: '65px' }}>Unit</th>
               <th style={{ ...th, width: '130px' }}>
@@ -505,7 +506,7 @@ export default function LineItemsEditor({ lines, setLines, interstate, products 
                   <td style={td}>
                     {readOnly
                       ? <span style={{ fontFamily: 'monospace', fontSize: '12px' }}>{line.hsn_code || '—'}</span>
-                      : <input value={line.hsn_code} onChange={e => updateLine(idx, 'hsn_code', e.target.value)} placeholder='HSN' style={{ ...inp, fontFamily: 'monospace' }} />
+                      : <input value={line.hsn_code} onChange={e => updateLine(idx, 'hsn_code', e.target.value)} placeholder={codeLabel} style={{ ...inp, fontFamily: 'monospace' }} />
                     }
                     {!readOnly && line._hsn_resolved_rate !== null && !isOverride && (
                       <div style={{ marginTop: '3px', fontSize: '10px', fontWeight: 600, color: '#1a5c30', background: '#e8f3ec', padding: '1px 5px', borderRadius: '3px', display: 'inline-block' }}>

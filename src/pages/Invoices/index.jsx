@@ -20,7 +20,7 @@ import { useAuth } from '../../hooks/useAuth'
 import { hasFullAccess } from '../../utils/roles'
 import { useEntityAccess } from '../../hooks/useEntityAccess'
 import { fetchEntityAvailableStock, findLinesMissingProductName, findLinesExceedingStock, getInvoiceLifecycleStage } from '../../utils/stock'
-import { isOrderOpenForDocs, orderLabel } from '../../utils/orders'
+import { isOrderOpenForDocs, orderLabel, revertLegAfterInvoiceRemoved } from '../../utils/orders'
 import { PAYMENT_TERMS_OPTIONS, dueDateForTerms } from '../../utils/paymentTerms'
 import { printDocument } from '../../utils/documentTemplate'
 import { downloadDocumentExcel } from '../../utils/documentExcel'
@@ -35,6 +35,8 @@ import InvoiceVehicles from '../../components/InvoiceVehicles'
 import KeepListMounted from '../../components/KeepListMounted'
 
 const INV_STATUSES = ['draft', 'submitted', 'partial', 'paid', 'cancelled']
+// CHANGED: service invoices (migration 067) — SAC lines, no stock, no E-way Bill
+const INV_TYPE_LABEL = { sales: 'Sales', service: 'Service', purchase: 'Purchase', intercompany: 'Intercompany' }
 
 // CHANGED: LineItemsEditor lines carry UI-only helper fields (_id, _cost_rate,
 // _margin_pct, _hsn_*) that are NOT columns on invoice_lines. Sending them made
@@ -390,6 +392,10 @@ function InvoiceList({ refreshKey }) {
       // PO stuck on 'completed'.
       const poIds = [...new Set(invoices.filter(i => selected.has(i.id) && i.po_id).map(i => i.po_id))]
       for (const poId of poIds) await syncLinkedDocStatus('po', poId, { allowReopen: true })
+      // CHANGED: undo leg delivered marks set by these invoices' E-way Bills
+      for (const i of invoices.filter(x => selected.has(x.id) && x.eway_bill_no && x.order_leg_id)) {
+        await revertLegAfterInvoiceRemoved(supabase, i.order_leg_id, i.id)
+      }
     }
     setBulkDeleting(false)
     setConfirmBulkDelete(false)
@@ -408,7 +414,7 @@ function InvoiceList({ refreshKey }) {
     }] : []),
     { label: 'S.No.',      render: (row, idx) => <span style={{ color: C.textMuted }}>{idx + 1}</span> },
     { label: 'Invoice No', render: i => <span style={{ fontFamily: 'monospace', fontWeight: 600 }}>{i.invoice_no || '—'}</span> },
-    { label: 'Type',    render: i => <Badge status={i.invoice_type} label={i.invoice_type === 'sales' ? 'Sales' : 'Purchase'} /> },
+    { label: 'Type',    render: i => <Badge status={i.invoice_type} label={INV_TYPE_LABEL[i.invoice_type] || i.invoice_type} /> },
     { label: 'Seller',  render: i => <span style={{ fontSize: '12px' }}>{i.seller?.short_name || i.seller?.name}</span> },
     { label: 'Buyer',   render: i => <span style={{ fontSize: '12px' }}>{i.buyer?.short_name || i.buyer?.name}</span> },
     { label: 'Date',    render: i => <span style={{ fontSize: '12px' }}>{fmtDate(i.invoice_date)}</span> },
@@ -452,7 +458,7 @@ function InvoiceList({ refreshKey }) {
       <div style={{ display: 'flex', gap: '10px', marginBottom: '16px', flexWrap: 'wrap' }}>
         <input value={search} onChange={e => setSearch(e.target.value)} placeholder='Search invoice no, entity…'
           style={{ padding: '8px 12px', border: `1.5px solid ${C.border}`, borderRadius: '6px', background: C.surface, fontSize: '13px', outline: 'none', flex: 1, minWidth: '180px', fontFamily: 'inherit' }} />
-        <MultiSelectDropdown options={[{ value: 'sales', label: 'Sales' }, { value: 'purchase', label: 'Purchase' }]} selected={typeFilter} onChange={setType} placeholder='All types' />
+        <MultiSelectDropdown options={[{ value: 'sales', label: 'Sales' }, { value: 'service', label: 'Service' }, { value: 'purchase', label: 'Purchase' }]} selected={typeFilter} onChange={setType} placeholder='All types' />
         <MultiSelectDropdown options={INV_STATUSES} selected={statusFilter} onChange={setStatus} placeholder='All statuses' />
         <MultiSelectDropdown options={entities.map(e => ({ value: e.id, label: e.short_name || e.name }))} selected={sellerEntityFilter} onChange={setSellerEntityF} placeholder='All Seller Entities' capitalize={false} title='Seller Entity' />
         <MultiSelectDropdown options={entities.map(e => ({ value: e.id, label: e.short_name || e.name }))} selected={buyerEntityFilter} onChange={setBuyerEntityF} placeholder='All Buyer Entities' capitalize={false} title='Buyer Entity' />
@@ -742,7 +748,14 @@ function NewInvoice() {
 
     // CHANGED: every stock-affecting line must carry a product_name — otherwise
     // it's invisible to Actual Stock / Stock Position. Hard block.
-    const missing = findLinesMissingProductName(lines)
+    // CHANGED: service invoices have no products and never touch stock — they
+    // need a description and a SAC code on every line instead.
+    const isService = form.invoice_type === 'service'
+    if (isService) {
+      const bad = lines.map((l, i) => (!String(l.description || '').trim() || !String(l.hsn_code || '').trim()) ? i + 1 : null).filter(Boolean)
+      if (bad.length) return setToast({ message: `Line ${bad.join(', ')}: enter a description and SAC code`, type: 'error' })
+    }
+    const missing = isService ? [] : findLinesMissingProductName(lines)
     if (missing.length > 0) {
       return setToast({ message: `Line ${missing.map(l => l._lineNo).join(', ')}: select a product before saving — stock tracking needs it.`, type: 'error' })
     }
@@ -750,7 +763,7 @@ function NewInvoice() {
     // CHANGED: billing more than the seller actually has on hand is a
     // warning, not a hard block (they may dispatch from a fresh purchase
     // before the E-way Bill goes out) — same pattern as PI's stock check.
-    if (!skipStockCheck) {
+    if (!skipStockCheck && !isService) {
       const exceeding = findLinesExceedingStock(lines, stockMap)
       if (exceeding.length > 0) {
         setStockWarning(`${exceeding.length} line(s) bill more quantity than ${entities.find(e => e.id === form.seller_entity_id)?.short_name || 'the seller'} currently has in stock. Create this invoice anyway?`)
@@ -776,8 +789,9 @@ function NewInvoice() {
     } else {
       const sellerEntity = entities.find(e => e.id === form.seller_entity_id)
       // CHANGED: a sales invoice uses the seller's own number format when one is set (Entities → Document Numbering)
-      invoiceNo = form.invoice_type === 'sales'
-        ? await nextDocNo({ docType: 'sales_invoice', entityId: form.seller_entity_id, date: form.invoice_date, table: 'invoices', noCol: 'invoice_no', entityShort: sellerEntity?.short_name || sellerEntity?.name, fyCode })
+      // CHANGED: service invoices use the seller's Service Invoice number format (falls back like sales)
+      invoiceNo = form.invoice_type === 'sales' || form.invoice_type === 'service'
+        ? await nextDocNo({ docType: form.invoice_type === 'service' ? 'service_invoice' : 'sales_invoice', entityId: form.seller_entity_id, date: form.invoice_date, table: 'invoices', noCol: 'invoice_no', entityShort: sellerEntity?.short_name || sellerEntity?.name, fyCode })
         : await suggestNextNo({ table: 'invoices', noCol: 'invoice_no', entityShort: sellerEntity?.short_name || sellerEntity?.name, fyCode })
     }
 
@@ -922,6 +936,7 @@ function NewInvoice() {
             <FormRow label='Type'>
               <Select value={form.invoice_type} onChange={e => setF('invoice_type', e.target.value)}>
                 <option value='sales'>Sales Invoice</option>
+                <option value='service'>Service Invoice</option>
                 <option value='purchase'>Purchase Invoice</option>
               </Select>
             </FormRow>
@@ -984,7 +999,10 @@ function NewInvoice() {
             </div>
           )}
           <div style={{ marginTop: '12px' }}>
-            <LineItemsEditor lines={lines} setLines={setLines} interstate={form.is_interstate} hsnMap={hsnMap} asOfDate={form.invoice_date} stockMap={stockMap} products={products} roundOffOverride={roundOffOverride} onRoundOffOverrideChange={setRoundOffOverride} />
+            <LineItemsEditor lines={lines} setLines={setLines} interstate={form.is_interstate} hsnMap={hsnMap} asOfDate={form.invoice_date}
+              stockMap={form.invoice_type === 'service' ? undefined : stockMap} products={form.invoice_type === 'service' ? [] : products}
+              codeLabel={form.invoice_type === 'service' ? 'SAC' : 'HSN'}
+              roundOffOverride={roundOffOverride} onRoundOffOverrideChange={setRoundOffOverride} />
           </div>
         </Card>
 
@@ -1244,6 +1262,8 @@ function InvoiceDetail() {
     if (cancellingAfterEway) {
       await supabase.from('invoices').update({ status: 'cancelled', updated_at: new Date() })
         .eq('source_invoice_id', id).eq('invoice_type', 'purchase')
+      // CHANGED: undo the leg's delivered / cargo dispatched mark set by the E-way Bill
+      await revertLegAfterInvoiceRemoved(supabase, inv.order_leg_id, id)
       const { data: { user } } = await supabase.auth.getUser()
       if (user) {
         await supabase.from('notifications').insert({
@@ -1274,6 +1294,8 @@ function InvoiceDetail() {
     // Same for a linked PO — otherwise a deleted invoice leaves its PO stuck
     // on 'completed'.
     if (!error && inv?.po_id) await syncLinkedDocStatus('po', inv.po_id, { allowReopen: true })
+    // CHANGED: same leg undo as cancelling
+    if (!error && inv?.eway_bill_no) await revertLegAfterInvoiceRemoved(supabase, inv.order_leg_id, id)
     setDeleting(false); setConfirmDelete(false)
     if (error) return setToast({ message: error.message, type: 'error' })
     navigate('/invoices')
@@ -1302,6 +1324,7 @@ function InvoiceDetail() {
     setEwbEdit(true)
   }
   async function saveEwbForm() {
+    if (inv.invoice_type === 'service' && ewbForm.eway_bill_no) return setToast({ message: 'A service invoice has no goods, so it cannot carry an E-way Bill', type: 'error' }) // CHANGED
     if (!isValidEwayBill(ewbForm.eway_bill_no)) return setToast({ message: EWAY_BILL_ERROR, type: 'error' })
     setSectSaving(true)
     const wasEwaySet = !!inv.eway_bill_no
@@ -1446,9 +1469,10 @@ function InvoiceDetail() {
     // Same lock the E-way Bill / IRN sections have always had (see isLocked below).
     const transportLocked = !hasFullAccess(profile) && ['cancelled', 'paid'].includes(inv.status)
     if (!transportLocked && editForm.eway_bill_no && !isValidEwayBill(editForm.eway_bill_no)) return setToast({ message: EWAY_BILL_ERROR, type: 'error' })
+    if (inv.invoice_type === 'service' && editForm.eway_bill_no && !inv.eway_bill_no) return setToast({ message: 'A service invoice has no goods, so it cannot carry an E-way Bill', type: 'error' }) // CHANGED
     // CHANGED: same rule the create flow enforces — a line with no
     // product_id is invisible to stock tracking.
-    const missing = findLinesMissingProductName(editLines)
+    const missing = inv.invoice_type === 'service' ? [] : findLinesMissingProductName(editLines) // CHANGED: service lines have no product
     if (missing.length > 0) return setToast({ message: `Line ${missing.map(l => l._lineNo).join(', ')}: select a product before saving — stock tracking needs it.`, type: 'error' })
     // CHANGED: a seller / buyer change moves stock, the buyer's purchase entry
     // and recorded payments with it — ask once before doing that.
@@ -1593,7 +1617,7 @@ function InvoiceDetail() {
             {!editing && inv.status === 'submitted' && <Btn size='sm' variant='ghost' onClick={() => updateStatus('paid')}>Mark Paid</Btn>}
             {!editing && !['cancelled','paid'].includes(inv.status) && <Btn size='sm' variant='ghost' onClick={() => setConfirmCancel(true)} style={{ color: C.danger }}>Cancel</Btn>}
             {!editing && canDelete && <Btn size='sm' variant='danger' onClick={() => setConfirmDelete(true)} disabled={deleting}>{deleting?'Deleting…':'Delete'}</Btn>}
-            <Badge status={inv.invoice_type} label={inv.invoice_type === 'sales' ? 'Sales Invoice' : 'Purchase Invoice'} />
+            <Badge status={inv.invoice_type} label={`${INV_TYPE_LABEL[inv.invoice_type] || inv.invoice_type} Invoice`} />
             <Badge status={inv.status} />
             {(() => { const s = getInvoiceLifecycleStage(inv); return <Badge status={s.key} label={s.label} /> })()}
           </div>
@@ -1714,7 +1738,8 @@ function InvoiceDetail() {
           asOfDate={editing ? editForm.invoice_date : inv.invoice_date}
           readOnly={!editing}
           showMargin={true}
-          products={editing ? products : undefined}
+          products={editing && inv.invoice_type !== 'service' ? products : undefined}
+          codeLabel={inv.invoice_type === 'service' ? 'SAC' : 'HSN'}
           roundOffOverride={editing ? editRoundOffOverride : ''}
           onRoundOffOverrideChange={editing ? setEditRoundOffOverride : undefined}
         />

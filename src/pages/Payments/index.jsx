@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback, useMemo } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { supabase } from '../../supabaseClient'
+import AccountSelect from '../../components/AccountSelect' // CHANGED: bank / cash account on payments
 import { exportRows } from '../../utils/exportCsv' // CHANGED: CSV export of the rows on screen
 import {
   C, Btn, MultiSelectDropdown, Modal, ConfirmModal, Toast, EmptyState,
@@ -152,7 +153,7 @@ function BalancePreview({ amount, advance, adjustments, currency, usdRate }) {
 // invoice in the TDS / TCS tab.
 const EMPTY_PAY = {
   entity_id: '', party_entity_id: '',
-  actual_payment_date: '', payment_ref: '',
+  actual_payment_date: '', payment_ref: '', account_id: '',
   currency: 'INR', exchange_rate: '1',
   notes: '',
   lines: {},  // purchase invoice id → { checked, amount, adjustments }
@@ -160,7 +161,7 @@ const EMPTY_PAY = {
 }
 const EMPTY_EDIT = {
   invoice_id: '', amount: '', adjustments: '0', adjustment_notes: '',
-  actual_payment_date: '', payment_ref: '', currency: 'INR', exchange_rate: '1', notes: '',
+  actual_payment_date: '', payment_ref: '', account_id: '', currency: 'INR', exchange_rate: '1', notes: '',
 }
 
 function MiniLabel({ children }) {
@@ -277,7 +278,7 @@ function InvoicePaymentTracker() {
   function setP(k, v) {
     setForm(f => {
       const u = { ...f, [k]: v }
-      if (k === 'entity_id') { u.party_entity_id = ''; u.lines = {}; u.knock = {} }
+      if (k === 'entity_id') { u.party_entity_id = ''; u.lines = {}; u.knock = {}; u.account_id = '' }
       if (k === 'party_entity_id') { u.lines = {}; u.knock = {} }
       return u
     })
@@ -358,7 +359,7 @@ function InvoicePaymentTracker() {
         currency: form.currency, exchange_rate: toNum(form.exchange_rate) || 1,
         amount: cash, adjustments: toNum(l.adjustments) || 0,
         actual_payment_date: form.actual_payment_date, notes: form.notes || null,
-        payment_group_id: groupId, payment_ref: form.payment_ref || null,
+        payment_group_id: groupId, payment_ref: form.payment_ref || null, account_id: form.account_id || null,
         updated_at: new Date(),
       }
     }).filter(r => r.amount > 0 || r.adjustments > 0)
@@ -399,7 +400,7 @@ function InvoicePaymentTracker() {
       adjustments: payment.adjustments != null ? String(payment.adjustments) : '0',
       adjustment_notes: payment.adjustment_notes || '',
       actual_payment_date: payment.actual_payment_date || today(),
-      payment_ref: payment.payment_ref || '',
+      payment_ref: payment.payment_ref || '', account_id: payment.account_id || '',
       currency: payment.currency || 'INR',
       exchange_rate: payment.exchange_rate != null ? String(payment.exchange_rate) : '1',
       notes: payment.notes || '',
@@ -417,7 +418,7 @@ function InvoicePaymentTracker() {
     const { error } = await supabase.from('invoice_payments').update({
       amount: round2(toNum(editForm.amount)),
       adjustments: toNum(editForm.adjustments) || 0, adjustment_notes: editForm.adjustment_notes || null,
-      actual_payment_date: editForm.actual_payment_date, payment_ref: editForm.payment_ref || null,
+      actual_payment_date: editForm.actual_payment_date, payment_ref: editForm.payment_ref || null, account_id: editForm.account_id || null,
       currency: editForm.currency, exchange_rate: toNum(editForm.exchange_rate) || 1,
       notes: editForm.notes || null, updated_at: new Date(),
     }).eq('id', editingPayment.id)
@@ -622,9 +623,10 @@ function InvoicePaymentTracker() {
               </Select>
             </FormRow>
           </div>
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: '12px' }}>
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr 1fr', gap: '12px' }}>
             <FormRow label='Payment Date' required><Input type='date' value={form.actual_payment_date} onChange={e => setP('actual_payment_date', e.target.value)} /></FormRow>
             <FormRow label='Reference (UTR / cheque no)'><Input value={form.payment_ref} onChange={e => setP('payment_ref', e.target.value)} /></FormRow>
+            <FormRow label='Paid From'><AccountSelect entityId={form.entity_id} value={form.account_id} onChange={v => setP('account_id', v)} /></FormRow>
             <FormRow label='Currency'><Select value={form.currency} onChange={e => setP('currency', e.target.value)}>{CURRENCIES.map(c => <option key={c} value={c}>{c}</option>)}</Select></FormRow>
           </div>
 
@@ -666,6 +668,7 @@ function InvoicePaymentTracker() {
             <FormRow label='Reference (UTR / cheque no)'><Input value={editForm.payment_ref} onChange={e => setE('payment_ref', e.target.value)} /></FormRow>
             <FormRow label='Currency'><Select value={editForm.currency} onChange={e => setE('currency', e.target.value)}>{CURRENCIES.map(c => <option key={c} value={c}>{c}</option>)}</Select></FormRow>
           </div>
+          <FormRow label='Paid From'><AccountSelect entityId={editingPayment?.entity_id} value={editForm.account_id} onChange={v => setE('account_id', v)} /></FormRow>
           <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px' }}>
             <FormRow label='Adjustments'><Input type='number' value={editForm.adjustments} onChange={e => setE('adjustments', e.target.value)} placeholder='0' /></FormRow>
             <FormRow label='Adj. Notes'><Input value={editForm.adjustment_notes} onChange={e => setE('adjustment_notes', e.target.value)} /></FormRow>
@@ -749,8 +752,9 @@ function ExpensePaymentTracker() {
 
   function setF(k, v) { setForm(f => ({ ...f, [k]: v })) }
 
-  function openNew()   { setEditing(null); setForm({ ...EMPTY_EXP, from_entity_id: defaultEntityId }); setModalOpen(true) }
-  function openEdit(r) {
+  // Read-only since 2026-12-01 — kept so the tracker can be reopened if needed.
+  function _openNew()   { setEditing(null); setForm({ ...EMPTY_EXP, from_entity_id: defaultEntityId }); setModalOpen(true) }
+  function _openEdit(r) {
     setEditing(r)
     setForm({
       expense_category: r.expense_category||'', expense_type: r.expense_type||'Direct', expense_tag: r.expense_tag||'',
@@ -845,12 +849,18 @@ function ExpensePaymentTracker() {
         <MultiSelectDropdown options={EXPENSE_CATEGORIES} selected={categoryFilter} onChange={setCategoryFilter} placeholder='All categories' capitalize={false} />
         <div style={{ flex: 1 }} />
         <Btn variant='ghost' onClick={() => { if (!exportRows('expense_payments', filtered)) setToast({ message: 'Nothing to export', type: 'error' }) }}>↓ Export CSV</Btn>
-        <Btn onClick={openNew}>+ Add Expense</Btn>
+      </div>
+
+      {/* CHANGED 2026-12-01: this old tracker is read-only. It isn't linked to
+          expenses or parties, so nothing entered here reached the Party Ledger.
+          New vendor payments go in Expenses → Party Payments. */}
+      <div style={{ padding: '10px 14px', marginBottom: '14px', background: C.warningLight || '#fdf3e1', border: `1px solid ${C.border}`, borderRadius: '6px', fontSize: '13px', color: C.text }}>
+        Read-only history. Record new vendor payments in <strong>Expenses → Party Payments</strong> so they show in the Party Ledger.
       </div>
 
       <Card>
         {loading ? <div style={{ padding: '48px', textAlign: 'center', color: C.textMuted }}>Loading…</div>
-        : filtered.length === 0 ? <EmptyState icon='📊' title='No expense payments' action={<Btn onClick={openNew}>+ Add Expense</Btn>} />
+        : filtered.length === 0 ? <EmptyState icon='📊' title='No expense payments' />
         : (
           <div style={{ overflowX: 'auto' }}>
             <table style={{ width: '100%', borderCollapse: 'collapse', minWidth: '1700px' }}>
@@ -884,10 +894,7 @@ function ExpensePaymentTracker() {
                     <td style={td}><StatusPill status={r._status} isExpense /></td>
                     <td style={td}>
                       <div style={{ display: 'flex', gap: '4px' }}>
-                        <Btn size='sm' variant='ghost' onClick={() => openEdit(r)}>Edit</Btn>
-                        {r._status !== 'Paid' && r._status !== 'Closed' && <Btn size='sm' variant='success' onClick={() => setConfirmPaid(r)}>Mark Paid</Btn>}
                         <Btn size='sm' variant='ghost' onClick={() => setDetailOpen(r)} style={{ color: C.info }}>Docs</Btn>
-                        <Btn size='sm' variant='ghost' onClick={() => setConfirmDelete(r)} style={{ color: C.danger }}>Del</Btn>
                       </div>
                     </td>
                   </tr>
@@ -1021,7 +1028,7 @@ const ENTPAY_CATEGORIES = ['Advance', 'Loan', 'Capital Infusion', 'Refund', 'Ban
 const EMPTY_ENTPAY = {
   entity_id: '', party_entity_id: '', party_name: '',
   direction: 'paid', category: '', currency: 'INR', exchange_rate: '1',
-  amount: '', reference_no: '', actual_payment_date: '', notes: '',
+  amount: '', reference_no: '', actual_payment_date: '', notes: '', account_id: '',
 }
 
 function EntityPaymentLedger() {
@@ -1077,6 +1084,7 @@ function EntityPaymentLedger() {
     setForm(f => {
       const u = { ...f, [k]: v }
       if (k === 'party_entity_id' && v) u.party_name = ''
+      if (k === 'entity_id') u.account_id = '' // CHANGED: account belongs to the entity
       return u
     })
   }
@@ -1095,7 +1103,7 @@ function EntityPaymentLedger() {
       direction: p.direction || 'paid', category: p.category || '',
       currency: p.currency || 'INR', exchange_rate: p.exchange_rate != null ? String(p.exchange_rate) : '1',
       amount: p.amount != null ? String(p.amount) : '', reference_no: p.reference_no || '',
-      actual_payment_date: p.actual_payment_date || '', notes: p.notes || '',
+      actual_payment_date: p.actual_payment_date || '', notes: p.notes || '', account_id: p.account_id || '',
     })
     setModalOpen(true)
   }
@@ -1111,7 +1119,7 @@ function EntityPaymentLedger() {
       category: form.category || null, currency: form.currency,
       exchange_rate: toNum(form.exchange_rate) || 1, amount: toNum(form.amount),
       reference_no: form.reference_no || null, actual_payment_date: form.actual_payment_date,
-      notes: form.notes || null, updated_at: new Date(),
+      notes: form.notes || null, updated_at: new Date(), account_id: form.account_id || null,
     }
     let error
     if (editing) { const r = await supabase.from('entity_payments').update(payload).eq('id', editing.id); error = r.error }
@@ -1247,6 +1255,7 @@ function EntityPaymentLedger() {
             <FormRow label='Currency'><Select value={form.currency} onChange={e => setF('currency', e.target.value)}>{CURRENCIES.map(c => <option key={c} value={c}>{c}</option>)}</Select></FormRow>
             <FormRow label='Amount' required><Input type='number' value={form.amount} onChange={e => setF('amount', e.target.value)} /></FormRow>
             <FormRow label='Reference No'><Input value={form.reference_no} onChange={e => setF('reference_no', e.target.value)} /></FormRow>
+            <FormRow label={form.direction === 'received' ? 'Received In' : 'Paid From'}><AccountSelect entityId={form.entity_id} value={form.account_id} onChange={v => setF('account_id', v)} /></FormRow>
           </div>
 
           <SectionDivider label='Date & Notes' />

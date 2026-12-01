@@ -1,7 +1,7 @@
 import { useState, useEffect } from 'react'
 import { supabase } from '../../supabaseClient'
 import { fetchAllPages, excludeAutoPurchaseMirrors } from '../../utils/query'
-import { C, Card, FormRow, Select, StatCard, Badge, Btn, MultiSelectDropdown } from '../../components/UI/index'
+import { C, Card, FormRow, Select, StatCard, Badge, Btn } from '../../components/UI/index'
 import { formatINR, formatQty, toNum, round2 } from '../../utils/money'
 import { fmtDate, today } from '../../utils/dates'
 import { useEntityAccess } from '../../hooks/useEntityAccess'
@@ -9,16 +9,17 @@ import { fetchActualStockPosition } from '../../utils/stock'
 import { computeInvoiceOutstanding, groupTranchesByInvoice, fetchSettlements, groupSettlementsByInvoice, settlementFor } from '../../utils/payments'
 import { matchPurchasesToSales, calcMarginPct } from '../../utils/margin'
 import { downloadCSV } from '../../utils/csvTemplate'
+import { GLProfitLoss, TrialBalanceReport, BalanceSheetReport, GLPartyLedger, AccountStatement } from './GeneralLedger' // CHANGED: ledger-based reports
+import Gstr1 from './Gstr1' // CHANGED: GSTR-1 tables + offline-tool Excel
 import OrderTrail from './OrderTrail' // CHANGED: order → leg → invoice → challan → expense drill-down
-import TallyLedgerTable, { LedgerExportButtons } from './TallyLedger' // CHANGED: Tally-style ledger statements
-import { ledgerTotals } from '../../utils/ledgerExport'
 
 // CHANGED: "Compliance" is one tab in the main row, sitting next to Party
 // Ledger. Selecting it reveals a second-level sub-tab row for its two
 // reports (GST Summary, TDS/TCS Report) rather than splitting the main row
 // into groups.
-const TABS = ['P&L', 'Party Ledger', 'Compliance', 'Ledger', 'Profitability', 'Margin Report', 'Actual Stock', 'Stock Movements', 'Missing Products', 'Ageing', 'Order Trail'] // CHANGED: Order Trail — order → leg → invoice → challan → expense drill-down
-const COMPLIANCE_TABS = ['GST Summary', 'TDS/TCS Report']
+// CHANGED (2026-12-01): P&L, Party Ledger and Ledger now read the general ledger; Balance Sheet, Trial Balance, Account Statement added
+const TABS = ['P&L', 'Balance Sheet', 'Trial Balance', 'Party Ledger', 'Ledger', 'Account Statement', 'Compliance', 'Profitability', 'Margin Report', 'Actual Stock', 'Stock Movements', 'Missing Products', 'Ageing', 'Order Trail'] // CHANGED: Order Trail — order → leg → invoice → challan → expense drill-down
+const COMPLIANCE_TABS = ['GST Summary', 'GSTR-1', 'TDS/TCS Report']
 
 // 'YYYY-MM' → 'Jul 2026' for the month-wise GST table
 const MONTH_NAMES = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
@@ -35,12 +36,6 @@ function monthLabel(ym) {
 function resolveDateRange(fyFilter, dateFrom, dateTo) {
   if (dateFrom || dateTo) return { start: dateFrom || null, end: dateTo || null }
   return fyFilter ? { start: fyFilter.start_date, end: fyFilter.end_date } : null
-}
-// CHANGED: the period line printed on a ledger statement, e.g. "1 Apr 2026 to 31 Mar 2027".
-function periodLabel(range) {
-  if (!range || (!range.start && !range.end)) return 'All dates'
-  if (range.start && range.end) return `${fmtDate(range.start)} to ${fmtDate(range.end)}`
-  return range.start ? `From ${fmtDate(range.start)}` : `Up to ${fmtDate(range.end)}`
 }
 // Applies a resolved range to a Supabase query builder on one date column.
 function applyDateRange(query, range, col) {
@@ -93,129 +88,6 @@ function TaxRow({ label, taxable, cgst, sgst, igst }) {
 }
 
 // ─── P&L Report ───────────────────────────────────────────────────────────────
-function PLReport({ entities, fys, defaultEntityId }) {
-  const [entityId, setEntityId] = useState('')
-  useEffect(() => { if (defaultEntityId && !entityId) setEntityId(defaultEntityId) }, [defaultEntityId]) // eslint-disable-line react-hooks/exhaustive-deps
-  const [fyId, setFyId]         = useState('')
-  const [dateFrom, setDateFrom] = useState('')
-  const [dateTo, setDateTo]     = useState('')
-  const [data, setData]         = useState(null)
-  const [loading, setLoading]   = useState(false)
-
-  async function runReport() {
-    if (!entityId) return
-    setLoading(true)
-
-    // For selected entity, get:
-    // Sales: invoices where seller_entity_id = entityId
-    // Purchases: invoices where buyer_entity_id = entityId
-    // Expenses: expenses where entity_id = entityId
-    const range = resolveDateRange(fys.find(f => f.id === fyId), dateFrom, dateTo)
-
-    // CHANGED: excludeAutoPurchaseMirrors — without it, every internal-to-
-    // internal purchase this entity made shows up twice (its seller's real
-    // sales invoice AND the auto-mirrored 'purchase' copy of the same
-    // transaction), inflating this entity's own P&L purchases figure.
-    let salesQ = excludeAutoPurchaseMirrors(supabase.from('invoices')
-      .select('id,total_amount,taxable_amount,cgst_amount,sgst_amount,igst_amount,invoice_date')
-      .eq('seller_entity_id', entityId).eq('is_deleted', false)
-      .neq('status', 'cancelled'))
-
-    let purchasesQ = excludeAutoPurchaseMirrors(supabase.from('invoices')
-      .select('id,total_amount,taxable_amount,cgst_amount,sgst_amount,igst_amount,invoice_date')
-      .eq('buyer_entity_id', entityId).eq('is_deleted', false)
-      .neq('status', 'cancelled'))
-
-    let expensesQ = supabase.from('expenses')
-      .select('id,total_amount,amount,gst_amount,expense_type,expense_date')
-      .eq('entity_id', entityId).eq('is_deleted', false)
-
-    salesQ     = applyDateRange(salesQ, range, 'invoice_date')
-    purchasesQ = applyDateRange(purchasesQ, range, 'invoice_date')
-    expensesQ  = applyDateRange(expensesQ, range, 'expense_date')
-
-    const [{ data: sales }, { data: purchases }, { data: expenses }] = await Promise.all([salesQ, purchasesQ, expensesQ])
-
-    const totalSales     = (sales || []).reduce((s, i) => s + i.taxable_amount, 0)
-    const totalPurchases = (purchases || []).reduce((s, i) => s + i.taxable_amount, 0)
-    const totalExpenses  = (expenses || []).reduce((s, e) => s + e.amount, 0)
-    const grossProfit    = totalSales - totalPurchases
-    const netProfit      = grossProfit - totalExpenses
-
-    // Expense breakdown by type
-    const expenseByType = {}
-    ;(expenses || []).forEach(e => {
-      expenseByType[e.expense_type] = (expenseByType[e.expense_type] || 0) + e.amount
-    })
-
-    setData({ totalSales, totalPurchases, grossProfit, totalExpenses, netProfit, expenseByType, salesCount: (sales || []).length, purchasesCount: (purchases || []).length })
-    setLoading(false)
-  }
-
-  function handleExportCSV() {
-    if (!data) return
-    const rows = [
-      { metric: 'Sales (Taxable)', value: data.totalSales },
-      { metric: 'Purchases (Taxable)', value: data.totalPurchases },
-      { metric: 'Gross Profit', value: data.grossProfit },
-      { metric: 'Expenses', value: data.totalExpenses },
-      { metric: 'Net Profit', value: data.netProfit },
-      ...Object.entries(data.expenseByType).map(([type, amount]) => ({ metric: `Expense: ${type}`, value: amount })),
-    ]
-    downloadCSV(`pl_report_${today()}.csv`, ['metric', 'value'], rows)
-  }
-
-  return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: '20px' }}>
-      <div style={{ display: 'flex', gap: '12px', flexWrap: 'wrap', alignItems: 'flex-end' }}>
-        <FormRow label='Entity'>
-          <Select value={entityId} onChange={e => setEntityId(e.target.value)} style={{ minWidth: '200px' }}>
-            <option value=''>Select entity</option>
-            {entities.map(e => <option key={e.id} value={e.id}>{e.short_name || e.name}</option>)}
-          </Select>
-        </FormRow>
-        <FormRow label='Financial Year'>
-          <Select value={fyId} onChange={e => setFyId(e.target.value)} style={{ minWidth: '160px' }}>
-            <option value=''>All time</option>
-            {fys.map(f => <option key={f.id} value={f.id}>{f.name}</option>)}
-          </Select>
-        </FormRow>
-        <DateRangeFields dateFrom={dateFrom} setDateFrom={setDateFrom} dateTo={dateTo} setDateTo={setDateTo} />
-        <button data-ctrl-enter='' title='Ctrl+Enter' onClick={runReport} disabled={!entityId || loading}
-          style={{ padding: '8px 18px', background: C.accent, color: '#f5f0e8', border: 'none', borderRadius: '6px', fontWeight: 600, fontSize: '13px', cursor: !entityId ? 'not-allowed' : 'pointer', opacity: !entityId ? 0.5 : 1, fontFamily: 'inherit' }}>
-          {loading ? 'Running…' : 'Run Report'}
-        </button>
-        <Btn variant='ghost' onClick={handleExportCSV} disabled={!data}>↓ Export CSV</Btn>
-      </div>
-
-      {data && (
-        <>
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px,1fr))', gap: '12px' }}>
-            <StatCard label='Sales (Taxable)' value={formatINR(data.totalSales)} sub={`${data.salesCount} invoices`} />
-            <StatCard label='Purchases (Taxable)' value={formatINR(data.totalPurchases)} sub={`${data.purchasesCount} invoices`} />
-            <StatCard label='Gross Profit' value={formatINR(data.grossProfit)} color={data.grossProfit >= 0 ? C.success : C.danger} />
-            <StatCard label='Expenses' value={formatINR(data.totalExpenses)} color={C.warning} />
-            <StatCard label='Net Profit' value={formatINR(data.netProfit)} color={data.netProfit >= 0 ? C.success : C.danger} sub={data.totalSales > 0 ? `${((data.netProfit / data.totalSales) * 100).toFixed(1)}% margin` : undefined} />
-          </div>
-
-          {Object.keys(data.expenseByType).length > 0 && (
-            <Card style={{ padding: '16px' }}>
-              <div style={{ fontWeight: 700, fontSize: '13px', marginBottom: '12px' }}>Expense Breakdown</div>
-              {Object.entries(data.expenseByType).map(([type, amount]) => (
-                <div key={type} style={{ display: 'flex', justifyContent: 'space-between', padding: '6px 0', borderBottom: `1px solid ${C.border}`, fontSize: '13px' }}>
-                  <span style={{ textTransform: 'capitalize', color: C.textMid }}>{type}</span>
-                  <span style={{ fontWeight: 600 }}>{formatINR(amount)}</span>
-                </div>
-              ))}
-            </Card>
-          )}
-        </>
-      )}
-    </div>
-  )
-}
-
-// ─── GST Summary ─────────────────────────────────────────────────────────────
 function GSTSummary({ entities, fys, defaultEntityId }) {
   const [entityId, setEntityId] = useState('')
   useEffect(() => { if (defaultEntityId && !entityId) setEntityId(defaultEntityId) }, [defaultEntityId]) // eslint-disable-line react-hooks/exhaustive-deps
@@ -625,234 +497,6 @@ function TdsTcsReport({ entities, fys, defaultEntityId }) {
 }
 
 // ─── Ledger ───────────────────────────────────────────────────────────────────
-function Ledger({ entities, fys, defaultEntityId }) {
-  const [ourEntityId, setOurEntity] = useState('')
-  useEffect(() => { if (defaultEntityId && !ourEntityId) setOurEntity(defaultEntityId) }, [defaultEntityId]) // eslint-disable-line react-hooks/exhaustive-deps
-  const [partyId, setPartyId]       = useState('all')
-  const [fyId, setFyId]             = useState('')
-  const [dateFrom, setDateFrom]     = useState('')
-  const [dateTo, setDateTo]         = useState('')
-  const [ledger, setLedger]         = useState(null) // CHANGED: Tally-style statement (see TallyLedger.jsx)
-  const [exportError, setExportError] = useState('')
-  const [loading, setLoading]       = useState(false)
-
-  async function runReport() {
-    if (!ourEntityId) return
-    setLoading(true)
-    const range = resolveDateRange(fys.find(f => f.id === fyId), dateFrom, dateTo)
-    // CHANGED: fetched up to the period end only — entries before the period
-    // start are needed for the Opening Balance.
-    const upTo = range?.end ? { end: range.end } : null
-
-    // Sales invoices (Dr for our entity)
-    // CHANGED: excludeAutoPurchaseMirrors — see utils/query.js. A sale to an
-    // internal buyer would otherwise post twice: once as our real sales
-    // invoice, once as the buyer's auto-mirrored 'purchase' copy of it
-    // (which ALSO has seller_entity_id = us).
-    let salesQ = excludeAutoPurchaseMirrors(supabase.from('invoices')
-      .select('id,invoice_no,invoice_date,total_amount,buyer_entity_id,buyer:buyer_entity_id(name,short_name)')
-      .eq('seller_entity_id', ourEntityId).eq('is_deleted', false).neq('status', 'cancelled'))
-    if (partyId !== 'all') salesQ = salesQ.eq('buyer_entity_id', partyId)
-    salesQ = applyDateRange(salesQ, upTo, 'invoice_date')
-
-    // Purchase invoices (Cr for our entity)
-    let purchasesQ = excludeAutoPurchaseMirrors(supabase.from('invoices')
-      .select('id,invoice_no,invoice_date,total_amount,seller_entity_id,seller:seller_entity_id(name,short_name)')
-      .eq('buyer_entity_id', ourEntityId).eq('is_deleted', false).neq('status', 'cancelled'))
-    if (partyId !== 'all') purchasesQ = purchasesQ.eq('seller_entity_id', partyId)
-    purchasesQ = applyDateRange(purchasesQ, upTo, 'invoice_date')
-
-    // CHANGED (064): payments come from invoice_payments (where the Payments
-    // module records them) — the old `payments` table was never used and is
-    // empty. Our entity paying = Payment (Dr); our entity being paid =
-    // Receipt (Cr). Rows of one multi-invoice payment post as one voucher.
-    // Cash only: TDS on old payment rows now sits in the register (below).
-    let invPayQ = supabase.from('invoice_payments')
-      .select('id,payment_group_id,payment_ref,invoice_no,actual_payment_date,entity_id,party_entity_id,amount')
-      .eq('is_deleted', false).or(`entity_id.eq.${ourEntityId},party_entity_id.eq.${ourEntityId}`)
-    invPayQ = applyDateRange(invPayQ, upTo, 'actual_payment_date')
-
-    // TDS register (TDS only — TCS is a record and stays out of the balance).
-    // We deducted = Dr (less payable to the party); deducted from us = Cr.
-    let tdsQ = supabase.from('tds_tcs_entries')
-      .select('id,entry_date,amount,section_code,deducted_by_entity_id,deductee_entity_id,invoice:invoice_id(invoice_no)')
-      .eq('is_deleted', false).eq('entry_type', 'tds')
-      .or(`deducted_by_entity_id.eq.${ourEntityId},deductee_entity_id.eq.${ourEntityId}`)
-    tdsQ = applyDateRange(tdsQ, upTo, 'entry_date')
-
-    // Journal set-offs: the purchase side settled = Dr, the sales side = Cr.
-    let setoffQ = supabase.from('invoice_setoffs')
-      .select('id,journal_no,journal_date,entity_id,party_entity_id,amount')
-      .eq('is_deleted', false).or(`entity_id.eq.${ourEntityId},party_entity_id.eq.${ourEntityId}`)
-    setoffQ = applyDateRange(setoffQ, upTo, 'journal_date')
-
-    const [{ data: sales }, { data: purchases }, { data: invPays }, { data: tdsRegs }, { data: setoffRows }] = await Promise.all([salesQ, purchasesQ, invPayQ, tdsQ, setoffQ])
-    const entName = id => entities.find(e => e.id === id)?.short_name || entities.find(e => e.id === id)?.name
-    const partyOk = id => partyId === 'all' || id === partyId
-
-    const payVouchers = new Map()
-    for (const p of (invPays || [])) {
-      const weArePayer = p.entity_id === ourEntityId
-      const party = weArePayer ? p.party_entity_id : p.entity_id
-      if (!partyOk(party)) continue
-      const key = p.payment_group_id ? `g:${p.payment_group_id}|${weArePayer}` : `r:${p.id}`
-      if (!payVouchers.has(key)) payVouchers.set(key, { date: p.actual_payment_date, doc: p.payment_ref || p.invoice_no, party: entName(party), type: weArePayer ? 'Payment Out' : 'Receipt', dr: 0, cr: 0 })
-      const v = payVouchers.get(key)
-      if (weArePayer) v.dr += Number(p.amount) || 0; else v.cr += Number(p.amount) || 0
-    }
-    const tdsLedgerRows = (tdsRegs || []).flatMap(e => {
-      const weDeducted = e.deducted_by_entity_id === ourEntityId
-      const party = weDeducted ? e.deductee_entity_id : e.deducted_by_entity_id
-      if (!partyOk(party)) return []
-      const amt = Number(e.amount) || 0
-      return [{ date: e.entry_date, doc: e.invoice?.invoice_no || '', party: entName(party), type: 'TDS', dr: weDeducted ? amt : 0, cr: weDeducted ? 0 : amt }]
-    })
-    const journalAgg = new Map()
-    for (const o of (setoffRows || [])) {
-      const party = o.entity_id === ourEntityId ? o.party_entity_id : o.entity_id
-      if (!partyOk(party)) continue
-      const key = `${o.entity_id}|${o.journal_no}`
-      if (!journalAgg.has(key)) journalAgg.set(key, { date: o.journal_date, doc: o.journal_no, party: entName(party), amount: 0 })
-      journalAgg.get(key).amount += Number(o.amount) || 0
-    }
-    const journalLedgerRows = [...journalAgg.values()].flatMap(j => [
-      { date: j.date, doc: j.doc, party: j.party, type: 'Journal', dr: j.amount, cr: 0 },
-      { date: j.date, doc: j.doc, party: j.party, type: 'Journal', dr: 0, cr: j.amount },
-    ])
-
-    // Bill Discounting — disbursements (Dr: money received from bank) and repayments (Cr: money sent back)
-    let bdEventsQ = supabase.from('bill_discounting_events')
-      .select('id,discounting_date,net_proceeds,bank_name,bank:bank_id(name,short_name)')
-      .eq('entity_id', ourEntityId).eq('is_deleted', false)
-    bdEventsQ = applyDateRange(bdEventsQ, upTo, 'discounting_date')
-
-    let bdRepaysQ = supabase.from('bill_discounting_repayments')
-      .select('id,repayment_date,amount,interest_amount,total_payment,event_id, event:event_id(entity_id,bank_name,bank:bank_id(name,short_name))')
-      .order('repayment_date')
-    bdRepaysQ = applyDateRange(bdRepaysQ, upTo, 'repayment_date')
-
-    // Standalone (non-invoice) entries recorded in Payments → Entity Ledger —
-    // matches whichever side of `entity_payments` names our entity, so an
-    // entry recorded under the OTHER party's book still shows up here (with
-    // its direction flipped relative to us), same logic as buildEntityLedger
-    // in utils/payments.js.
-    let entPayQ = supabase.from('entity_payments')
-      .select('id,actual_payment_date,entity_id,party_entity_id,party_name,direction,amount,reference_no,notes')
-      .eq('is_deleted', false).or(`entity_id.eq.${ourEntityId},party_entity_id.eq.${ourEntityId}`)
-    entPayQ = applyDateRange(entPayQ, upTo, 'actual_payment_date')
-
-    const [{ data: bdEvents }, { data: bdRepays }, { data: entPayments }] = await Promise.all([bdEventsQ, bdRepaysQ, entPayQ])
-
-    // Filter repayments to this entity
-    const myRepays = (bdRepays || []).filter(r => r.event?.entity_id === ourEntityId)
-
-    const entityById = Object.fromEntries(entities.map(e => [e.id, e]))
-    // Dr when OUR entity paid out (a receivable-like advance, same
-    // convention as "Payment Out" above), Cr when our entity received (same
-    // convention as "Receipt" above) — flipped when the entry was recorded
-    // under the OTHER entity's book instead of ours.
-    const entPayRows = (entPayments || [])
-      .filter(p => partyId === 'all' || p.entity_id === partyId || p.party_entity_id === partyId)
-      .map(p => {
-        const weAreBookOwner = p.entity_id === ourEntityId
-        const dr = weAreBookOwner ? p.direction === 'paid' : p.direction === 'received'
-        const partyEntity = weAreBookOwner ? p.party_entity_id : p.entity_id
-        const party = entityById[partyEntity]?.short_name || entityById[partyEntity]?.name || (weAreBookOwner ? p.party_name : null)
-        return { date: p.actual_payment_date, doc: p.reference_no || '—', party, type: 'Standalone Payment', dr: dr ? p.amount : 0, cr: dr ? 0 : p.amount, _raw: p }
-      })
-
-    const ledgerRows = [
-      ...(sales || []).map(i => ({ date: i.invoice_date, doc: i.invoice_no, party: i.buyer?.short_name || i.buyer?.name, type: 'Sales Invoice', dr: i.total_amount, cr: 0 })),
-      ...(purchases || []).map(i => ({ date: i.invoice_date, doc: i.invoice_no, party: i.seller?.short_name || i.seller?.name, type: 'Purchase Invoice', dr: 0, cr: i.total_amount })),
-      ...payVouchers.values(),
-      ...tdsLedgerRows,
-      ...journalLedgerRows,
-      // Bill Discounting — disbursement is Dr (cash in), repayment is Cr (cash out)
-      ...(bdEvents || []).map(e => ({ date: e.discounting_date, doc: '', party: e.bank?.name || e.bank_name, type: 'BD Disbursement', dr: e.net_proceeds || 0, cr: 0 })),
-      ...myRepays.map(r => ({ date: r.repayment_date, doc: '', party: r.event?.bank?.name || r.event?.bank_name, type: 'BD Repayment', dr: 0, cr: (r.total_payment || r.amount) || 0 })),
-      ...entPayRows,
-    ].sort((a, b) => new Date(a.date) - new Date(b.date))
-
-    // CHANGED: Tally-style statement. Everything dated before the period start
-    // rolls into the Opening Balance; the rest are the vouchers of the period.
-    // Which side each entry posts to (Dr/Cr) is unchanged from before.
-    const VCH = { 'Sales Invoice': 'Sales', 'Purchase Invoice': 'Purchase', 'Receipt': 'Receipt', 'Payment Out': 'Payment', 'TDS': 'TDS', 'Journal': 'Journal', 'BD Disbursement': 'Bill Discounting', 'BD Repayment': 'BD Repayment' }
-    const start = range?.start || null
-    let opening = 0
-    const period = []
-    for (const r of ledgerRows) {
-      const dr = Number(r.dr) || 0, cr = Number(r.cr) || 0
-      if (start && (r.date || '') < start) { opening += dr - cr; continue }
-      period.push({ date: r.date, particulars: r.party || '—', vchType: VCH[r.type] || (dr > 0 ? 'Payment' : 'Receipt'), vchNo: r.doc && r.doc !== '—' ? r.doc : '', dr, cr })
-    }
-    const our = entities.find(e => e.id === ourEntityId)
-    const party = entities.find(e => e.id === partyId)
-    setLedger({
-      title: our?.name || our?.short_name || 'Ledger',
-      account: partyId === 'all' ? 'All parties' : (party?.name || party?.short_name || 'Party'),
-      period: periodLabel(range),
-      opening, rows: period,
-    })
-    setLoading(false)
-  }
-
-  function handleExportCSV() {
-    if (!ledger) return
-    const t = ledgerTotals(ledger)
-    downloadCSV(`ledger_${today()}.csv`, ['date', 'particulars', 'vch_type', 'vch_no', 'debit', 'credit'], [
-      { date: '', particulars: 'Opening Balance', vch_type: '', vch_no: '', debit: t.opening > 0 ? t.opening : '', credit: t.opening < 0 ? -t.opening : '' },
-      ...ledger.rows.map(r => ({ date: r.date, particulars: r.particulars, vch_type: r.vchType, vch_no: r.vchNo, debit: r.dr || '', credit: r.cr || '' })),
-      { date: '', particulars: 'Current Total', vch_type: '', vch_no: '', debit: t.totalDr, credit: t.totalCr },
-      { date: '', particulars: `Closing Balance (${t.closing >= 0 ? 'Dr' : 'Cr'})`, vch_type: '', vch_no: '', debit: t.closing >= 0 ? t.closing : '', credit: t.closing < 0 ? -t.closing : '' },
-    ])
-  }
-
-  return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: '20px' }}>
-      <div style={{ display: 'flex', gap: '12px', flexWrap: 'wrap', alignItems: 'flex-end' }}>
-        <FormRow label='Our Entity'>
-          <Select value={ourEntityId} onChange={e => setOurEntity(e.target.value)} style={{ minWidth: '180px' }}>
-            <option value=''>Select entity</option>
-            {entities.map(e => <option key={e.id} value={e.id}>{e.short_name || e.name}</option>)}
-          </Select>
-        </FormRow>
-        <FormRow label='Party'>
-          <Select value={partyId} onChange={e => setPartyId(e.target.value)} style={{ minWidth: '180px' }}>
-            <option value='all'>All parties</option>
-            {entities.filter(e => e.id !== ourEntityId).map(e => <option key={e.id} value={e.id}>{e.short_name || e.name}</option>)}
-          </Select>
-        </FormRow>
-        <FormRow label='Financial Year'>
-          <Select value={fyId} onChange={e => setFyId(e.target.value)} style={{ minWidth: '160px' }}>
-            <option value=''>All time</option>
-            {fys.map(f => <option key={f.id} value={f.id}>{f.name}</option>)}
-          </Select>
-        </FormRow>
-        <DateRangeFields dateFrom={dateFrom} setDateFrom={setDateFrom} dateTo={dateTo} setDateTo={setDateTo} />
-        <button data-ctrl-enter='' title='Ctrl+Enter' onClick={runReport} disabled={!ourEntityId || loading}
-          style={{ padding: '8px 18px', background: C.accent, color: '#f5f0e8', border: 'none', borderRadius: '6px', fontWeight: 600, fontSize: '13px', cursor: !ourEntityId ? 'not-allowed' : 'pointer', opacity: !ourEntityId ? 0.5 : 1, fontFamily: 'inherit' }}>
-          {loading ? 'Running…' : 'Run Report'}
-        </button>
-        <LedgerExportButtons ledger={ledger} onError={setExportError} />
-        <Btn variant='ghost' onClick={handleExportCSV} disabled={!ledger}>↓ CSV</Btn>
-      </div>
-      {exportError && <div style={{ padding: '10px 14px', background: '#fbeaea', color: C.danger, borderRadius: '6px', fontSize: '13px' }}>{exportError}</div>}
-
-      {ledger && <TallyLedgerTable ledger={ledger} />}
-
-      {!loading && !ledger && (
-        <div style={{ textAlign: 'center', padding: '48px', color: C.textMuted, fontSize: '13px' }}>
-          Select an entity, then click "Run Report" to generate the ledger.
-        </div>
-      )}
-    </div>
-  )
-}
-
-// ─── Entity-wise Profitability ──────────────────────────────────────────────────
-// Same underlying math as the single-entity P&L tab, but computed for every
-// entity at once so entities can be compared side by side rather than
-// checked one at a time.
 function ProfitabilityReport({ entities, fys }) {
   const [fyId, setFyId]       = useState('')
   const [dateFrom, setDateFrom] = useState('')
@@ -1659,133 +1303,6 @@ function AgeingReport({ entities, defaultEntityId }) {
   )
 }
 
-// ─── Party Ledger ───────────────────────────────────────────────────────────────
-// A vendor ledger for parties from the global parties master, across one or
-// more of our entities: expenses booked (what we owe) vs party_payments (what we paid),
-// with a running outstanding balance. Distinct from the entity-vs-entity Ledger.
-function PartyLedger({ entities, parties, fys, defaultEntityId }) {
-  // CHANGED: entity and party are multi-select. Nothing ticked = all of them
-  // (entities are still limited to the ones this user has access to, by RLS).
-  const [entityIds, setEntityIds] = useState([])
-  const [defaulted, setDefaulted] = useState(false)
-  useEffect(() => { if (defaultEntityId && !defaulted) { setEntityIds([defaultEntityId]); setDefaulted(true) } }, [defaultEntityId]) // eslint-disable-line react-hooks/exhaustive-deps
-  const [partyIds, setPartyIds] = useState([])
-  const [fyId, setFyId]         = useState('')
-  const [dateFrom, setDateFrom] = useState('')
-  const [dateTo, setDateTo]     = useState('')
-  const [ledger, setLedger]     = useState(null)
-  const [loading, setLoading]   = useState(false)
-  const [error, setError]       = useState('')
-
-  async function runReport() {
-    setLoading(true)
-    setError('')
-    const range = resolveDateRange(fys.find(f => f.id === fyId), dateFrom, dateTo)
-    // CHANGED: fetched up to the period end only, so everything before the
-    // period start can be rolled into the Opening Balance.
-    const upTo = range?.end ? { end: range.end } : null
-    const scope = q => {
-      if (entityIds.length) q = q.in('entity_id', entityIds)
-      if (partyIds.length)  q = q.in('party_id', partyIds)
-      return q
-    }
-    // vendor_invoice_no is the main identifier; expense_no is the system reference.
-    const [{ data: exps, error: expErr }, { data: pays, error: payErr }] = await Promise.all([
-      fetchAllPages(() => applyDateRange(scope(supabase.from('expenses')
-        .select('id,entity_id,party_id,expense_no,vendor_invoice_no,vendor_invoice_date,expense_date,description,total_amount')
-        .eq('is_deleted', false).not('party_id', 'is', null)), upTo, 'expense_date').order('expense_date').order('id')),
-      fetchAllPages(() => applyDateRange(scope(supabase.from('party_payments')
-        .select('id,entity_id,party_id,payment_date,amount,tds_amount,reference,mode,expense:expense_id(expense_no,vendor_invoice_no)')
-        .eq('is_deleted', false)), upTo, 'payment_date').order('payment_date').order('id')),
-    ])
-    if (expErr || payErr) { setLedger(null); setError((expErr || payErr).message); setLoading(false); return }
-
-    const entityName = id => { const e = entities.find(x => x.id === id); return e ? (e.short_name || e.name) : '—' }
-    const partyName  = id => parties.find(p => p.id === id)?.name || '—'
-    // CHANGED: Tally-style statement of the party's account in our books.
-    //   Expense booked  → Credit (we owe the party)
-    //   Payment made    → Debit  (cash paid + TDS withheld — the TDS still
-    //                     settles the bill, same convention as computeInvoiceOutstanding)
-    // So a Credit closing balance = still payable to the party.
-    const all = [
-      ...(exps || []).map(e => ({ date: e.expense_date, entity: entityName(e.entity_id), party: partyName(e.party_id),
-        particulars: partyName(e.party_id), note: [entityName(e.entity_id), e.description].filter(Boolean).join(' · '),
-        vchType: 'Expense', vchNo: e.vendor_invoice_no || e.expense_no || '', dr: 0, cr: Number(e.total_amount) || 0 })),
-      ...(pays || []).map(p => ({ date: p.payment_date, entity: entityName(p.entity_id), party: partyName(p.party_id),
-        particulars: partyName(p.party_id),
-        note: [entityName(p.entity_id), p.mode, (p.expense?.vendor_invoice_no || p.expense?.expense_no) ? `against ${p.expense.vendor_invoice_no || p.expense.expense_no}` : '', Number(p.tds_amount) ? `incl. TDS ${formatINR(p.tds_amount)}` : ''].filter(Boolean).join(' · '),
-        vchType: 'Payment', vchNo: p.reference || '', dr: (Number(p.amount) || 0) + (Number(p.tds_amount) || 0), cr: 0 })),
-    ].sort((a, b) => new Date(a.date) - new Date(b.date))
-
-    const start = range?.start || null
-    let opening = 0
-    const period = []
-    for (const r of all) { if (start && (r.date || '') < start) opening += r.dr - r.cr; else period.push(r) }
-    const names = (ids, list, label, allLabel) => ids.length === 0 ? allLabel : ids.length <= 3 ? ids.map(id => { const x = list.find(v => v.id === id); return x ? (x.name || x.short_name) : '' }).filter(Boolean).join(', ') : `${ids.length} ${label}`
-    setLedger({
-      title: names(entityIds, entities, 'entities', 'All entities'),
-      account: names(partyIds, parties, 'parties', 'All parties'),
-      period: periodLabel(range),
-      opening, rows: period,
-    })
-    setLoading(false)
-  }
-
-  function handleExportCSV() {
-    if (!ledger) return
-    const t = ledgerTotals(ledger)
-    const blank = { date: '', entity: '', party: '', vch_type: '', vch_no: '', note: '' }
-    downloadCSV(`party_ledger_${today()}.csv`, ['date', 'entity', 'party', 'particulars', 'vch_type', 'vch_no', 'note', 'debit', 'credit'], [
-      { ...blank, particulars: 'Opening Balance', debit: t.opening > 0 ? t.opening : '', credit: t.opening < 0 ? -t.opening : '' },
-      ...ledger.rows.map(r => ({ date: r.date, entity: r.entity, party: r.party, particulars: r.particulars, vch_type: r.vchType, vch_no: r.vchNo, note: r.note, debit: r.dr || '', credit: r.cr || '' })),
-      { ...blank, particulars: 'Current Total', debit: t.totalDr, credit: t.totalCr },
-      { ...blank, particulars: `Closing Balance (${t.closing >= 0 ? 'Dr' : 'Cr'})`, debit: t.closing >= 0 ? t.closing : '', credit: t.closing < 0 ? -t.closing : '' },
-    ])
-  }
-
-  const closing = ledger ? ledgerTotals(ledger).closing : 0
-
-  return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: '20px' }}>
-      <div style={{ display: 'flex', gap: '12px', flexWrap: 'wrap', alignItems: 'flex-end' }}>
-        <FormRow label='Entity'>
-          <MultiSelectDropdown options={entities.map(e => ({ value: e.id, label: e.short_name || e.name }))} selected={entityIds} onChange={setEntityIds} placeholder='All entities' capitalize={false} style={{ minWidth: '180px' }} />
-        </FormRow>
-        <FormRow label='Party'>
-          <MultiSelectDropdown options={parties.map(p => ({ value: p.id, label: p.name }))} selected={partyIds} onChange={setPartyIds} placeholder='All parties' capitalize={false} style={{ minWidth: '200px' }} />
-        </FormRow>
-        <FormRow label='Financial Year'>
-          <Select value={fyId} onChange={e => setFyId(e.target.value)} style={{ minWidth: '160px' }}>
-            <option value=''>All time</option>
-            {fys.map(f => <option key={f.id} value={f.id}>{f.name}</option>)}
-          </Select>
-        </FormRow>
-        <DateRangeFields dateFrom={dateFrom} setDateFrom={setDateFrom} dateTo={dateTo} setDateTo={setDateTo} />
-        <button data-ctrl-enter='' title='Ctrl+Enter' onClick={runReport} disabled={loading}
-          style={{ padding: '8px 18px', background: C.accent, color: '#f5f0e8', border: 'none', borderRadius: '6px', fontWeight: 600, fontSize: '13px', cursor: loading ? 'not-allowed' : 'pointer', opacity: loading ? 0.5 : 1 }}>
-          {loading ? 'Running…' : 'Run Report'}
-        </button>
-        <LedgerExportButtons ledger={ledger} onError={setError} />
-        <Btn variant='ghost' onClick={handleExportCSV} disabled={!ledger}>↓ CSV</Btn>
-      </div>
-
-      {error && <div style={{ padding: '12px 14px', background: '#fbeaea', color: C.danger, borderRadius: '6px', fontSize: '13px' }}>Report could not be loaded: {error}</div>}
-
-      {ledger && (
-        <>
-          <div style={{ fontSize: '12px', color: C.textSoft }}>
-            {closing < 0 ? `Credit closing balance — ${formatINR(-closing)} still payable.` : closing > 0 ? `Debit closing balance — ${formatINR(closing)} paid in advance / overpaid.` : 'Settled — nothing outstanding.'}
-          </div>
-          <TallyLedgerTable ledger={ledger} />
-        </>
-      )}
-      {!loading && !error && !ledger && (
-        <div style={{ textAlign: 'center', padding: '48px', color: C.textMuted, fontSize: '13px' }}>Pick entities and parties (leave blank for all), then Run Report.</div>
-      )}
-    </div>
-  )
-}
-
 // ─── Reports Shell ────────────────────────────────────────────────────────────
 export default function Reports() {
   const [tab, setTab]           = useState('P&L')
@@ -1844,11 +1361,15 @@ export default function Reports() {
         </div>
       )}
 
-      {tab === 'P&L'         && <PLReport entities={entities} fys={fys} defaultEntityId={defaultEntityId} />}
+      {tab === 'P&L'         && <GLProfitLoss entities={entities} fys={fys} defaultEntityId={defaultEntityId} />}
+      {tab === 'Balance Sheet' && <BalanceSheetReport entities={entities} defaultEntityId={defaultEntityId} />}
+      {tab === 'Trial Balance' && <TrialBalanceReport entities={entities} fys={fys} defaultEntityId={defaultEntityId} />}
+      {tab === 'Account Statement' && <AccountStatement entities={entities} fys={fys} defaultEntityId={defaultEntityId} />}
       {tab === 'Compliance' && complianceTab === 'GST Summary' && <GSTSummary entities={entities} fys={fys} defaultEntityId={defaultEntityId} />}
+      {tab === 'Compliance' && complianceTab === 'GSTR-1' && <Gstr1 entities={entities} defaultEntityId={defaultEntityId} />}
       {tab === 'Compliance' && complianceTab === 'TDS/TCS Report' && <TdsTcsReport entities={entities} fys={fys} defaultEntityId={defaultEntityId} />}
-      {tab === 'Party Ledger' && <PartyLedger entities={entities} parties={parties} fys={fys} defaultEntityId={defaultEntityId} />}
-      {tab === 'Ledger'      && <Ledger entities={entities} fys={fys} defaultEntityId={defaultEntityId} />}
+      {tab === 'Party Ledger' && <GLPartyLedger mode='party' entities={entities} parties={parties} fys={fys} />}
+      {tab === 'Ledger'      && <GLPartyLedger mode='entity' entities={entities} parties={parties} fys={fys} defaultEntityId={defaultEntityId} />}
       {tab === 'Profitability' && <ProfitabilityReport entities={entities} fys={fys} />}
       {tab === 'Margin Report' && <MarginReport entities={entities} fys={fys} defaultEntityId={defaultEntityId} />}
       {tab === 'Actual Stock'    && <ActualStockReport entities={entities} defaultEntityId={defaultEntityId} />}

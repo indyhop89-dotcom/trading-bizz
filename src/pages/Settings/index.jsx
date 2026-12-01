@@ -13,6 +13,9 @@ import { downloadTemplate, detectDelimiter } from '../../utils/csvTemplate'
 import { useAuth } from '../../hooks/useAuth'
 import { hasFullAccess } from '../../utils/roles'
 import InvoiceFormats from './InvoiceFormats' // CHANGED: preview / rename / assign invoice formats
+import PeriodLock from './PeriodLock'     // CHANGED: per-entity books lock date (migration 066)
+import EditHistory from './EditHistory'   // CHANGED: audit trail viewer (migration 066)
+import MoneyAccounts from './MoneyAccounts' // CHANGED: bank & cash accounts (migration 068)
 import { isValidGSTIN, isValidPAN, GSTIN_ERROR, PAN_ERROR } from '../../utils/validation'
 
 // REBUILT — this file was found to contain a copy of the Invoices module
@@ -22,7 +25,7 @@ import { isValidGSTIN, isValidPAN, GSTIN_ERROR, PAN_ERROR } from '../../utils/va
 // existing hsn_master CSV template format already defined in csvTemplate.js.
 // If a better version turns up in git history, prefer that over this file.
 
-const TABS = ['My Profile', 'Financial Years', 'Entity Groups', 'HSN Master', 'Parties', 'Invoice Formats', 'Users'] // CHANGED: Invoice Formats
+const TABS = ['My Profile', 'Financial Years', 'Entity Groups', 'HSN Master', 'Parties', 'Invoice Formats', 'Bank & Cash', 'Period Lock', 'Edit History', 'Users'] // CHANGED: Bank & Cash, Period Lock, Edit History
 
 // ─── Row Actions Menu ───────────────────────────────────────────────────────────
 // A dropdown rendered via a portal into document.body, positioned by the
@@ -1417,6 +1420,9 @@ export default function Settings() {
       {tab === 'HSN Master'      && <HsnMaster />}
       {tab === 'Parties'         && <Parties />}
       {tab === 'Invoice Formats' && <InvoiceFormats />}
+      {tab === 'Bank & Cash'     && <MoneyAccounts />}
+      {tab === 'Period Lock'     && <PeriodLock />}
+      {tab === 'Edit History'    && <EditHistory />}
       {tab === 'Users'           && <Users />}
     </div>
   )

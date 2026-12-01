@@ -121,7 +121,7 @@ export default function Dashboard() {
         excludeAutoPurchaseMirrors(supabase.from('invoices').select('id,status,total_amount,outstanding_amount,invoice_type').eq('is_deleted', false)),
         supabase.from('payments').select('id,payment_type,net_amount,payment_date').eq('is_deleted', false),
         supabase.from('orders').select('id,status').eq('is_deleted', false),
-        supabase.from('expenses').select('id,status,total_amount').eq('is_deleted', false),
+        supabase.from('expenses').select('id,status,total_amount,settled_amount,paid_override').eq('is_deleted', false),
         // CHANGED: was querying 'bill_discounting' — a table from an old
         // migration the app has never actually written real events to (see
         // 013_missing_payment_bank_tables.sql). This always returned 0/empty.
@@ -139,7 +139,8 @@ export default function Dashboard() {
       const totalReceipts    = (payments || []).filter(p => p.payment_type === 'receipt').reduce((s, p) => s + p.net_amount, 0)
       const totalPaymentsOut = (payments || []).filter(p => p.payment_type === 'payment').reduce((s, p) => s + p.net_amount, 0)
       const openOrders       = (orders || []).filter(o => o.status === 'open' || o.status === 'in_progress').length
-      const unpaidExpenses   = (expenses || []).filter(e => e.status === 'unpaid').reduce((s, e) => s + e.total_amount, 0)
+      // CHANGED: outstanding = bill − paid (cash + TDS), skipping bills marked Paid by hand
+      const unpaidExpenses   = (expenses || []).filter(e => e.status !== 'cancelled' && !e.paid_override).reduce((s, e) => s + Math.max(0, (e.total_amount || 0) - (e.settled_amount || 0)), 0)
       const bdOutstanding    = (bdEvents || []).filter(e => e.status === 'active').reduce((s, e) => s + (e.outstanding_amount || 0), 0)
       const overdueInvoices  = (invoices || []).filter(i => i.outstanding_amount > 0 && i.status !== 'paid' && i.status !== 'cancelled').length
 
